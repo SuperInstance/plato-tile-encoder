@@ -4,12 +4,14 @@
 //! Compatible with plato-tile-bridge C struct format.
 //!
 //! ```rust
+//! use plato_tile_encoder::{decode_json, encode_base64, encode_binary, encode_json, EncodedTile};
+//!
 //! let tile = EncodedTile::new("id", "Q?", "A!", &["math"], "math", 0.9);
 //! let json = encode_json(&tile);
-//! let back = decode_json(&json).unwrap();
+//! let _back = decode_json(&json).unwrap();
 //! let bytes = encode_binary(&tile);
 //! assert_eq!(bytes.len(), 384);
-//! let b64 = encode_base64(&tile);
+//! let _b64 = encode_base64(&tile);
 //! ```
 
 /// The canonical tile representation.
@@ -27,10 +29,16 @@ pub struct EncodedTile {
 
 impl EncodedTile {
     pub fn new(id: &str, q: &str, a: &str, tags: &[&str], domain: &str, conf: f64) -> Self {
-        Self { id: id.to_string(), question: q.to_string(), answer: a.to_string(),
-               tags: tags.iter().map(|s| s.to_string()).collect(),
-               domain: domain.to_string(), confidence: conf.max(0.0).min(1.0),
-               ghost_score: 0.0, use_count: 0 }
+        Self {
+            id: id.to_string(),
+            question: q.to_string(),
+            answer: a.to_string(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            domain: domain.to_string(),
+            confidence: conf.clamp(0.0, 1.0),
+            ghost_score: 0.0,
+            use_count: 0,
+        }
     }
 }
 
@@ -52,38 +60,23 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-fn unescape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(code) { out.push(ch); }
-                    }
-                }
-                _ => {}
-            }
-        } else { out.push(c); }
-    }
-    out
-}
-
 /// Encode tile to JSON string.
 pub fn encode_json(tile: &EncodedTile) -> String {
-    let tags: Vec<String> = tile.tags.iter().map(|t| format!("\"{}\"", escape_json(t))).collect();
+    let tags: Vec<String> = tile
+        .tags
+        .iter()
+        .map(|t| format!("\"{}\"", escape_json(t)))
+        .collect();
     format!(
-        r#"{{"id":"{}","question":"{}","answer":"{}","tags":[{}],"domain":"{}","confidence":{},"ghost_score":{},"use_count":{}}}"#,
-        escape_json(&tile.id), escape_json(&tile.question), escape_json(&tile.answer),
-        tags.join(","), escape_json(&tile.domain),
-        format!("{:.6}", tile.confidence), format!("{:.6}", tile.ghost_score), tile.use_count
+        r#"{{"id":"{}","question":"{}","answer":"{}","tags":[{}],"domain":"{}","confidence":{:.6},"ghost_score":{:.6},"use_count":{}}}"#,
+        escape_json(&tile.id),
+        escape_json(&tile.question),
+        escape_json(&tile.answer),
+        tags.join(","),
+        escape_json(&tile.domain),
+        tile.confidence,
+        tile.ghost_score,
+        tile.use_count
     )
 }
 
@@ -97,7 +90,16 @@ pub fn decode_json(s: &str) -> Option<EncodedTile> {
     let ghost_score = extract_f64(s, "\"ghost_score\"").unwrap_or(0.0);
     let use_count = extract_f64(s, "\"use_count\"").unwrap_or(0.0) as u32;
     let tags = extract_str_array(s, "\"tags\"");
-    Some(EncodedTile { id, question, answer, tags, domain, confidence, ghost_score, use_count })
+    Some(EncodedTile {
+        id,
+        question,
+        answer,
+        tags,
+        domain,
+        confidence,
+        ghost_score,
+        use_count,
+    })
 }
 
 fn extract_str(s: &str, key: &str) -> Option<String> {
@@ -118,7 +120,9 @@ fn extract_str(s: &str, key: &str) -> Option<String> {
             }
             continue;
         }
-        if c == '"' { break; }
+        if c == '"' {
+            break;
+        }
         out.push(c);
     }
     Some(out)
@@ -128,17 +132,25 @@ fn extract_f64(s: &str, key: &str) -> Option<f64> {
     let pat = format!("{}:", key);
     let start = s.find(&pat)?;
     let rest = &s[start + pat.len()..];
-    let end = rest.find(|c: char| c == ',' || c == '}')?;
+    let end = rest.find([',', '}'])?;
     rest[..end].trim().parse().ok()
 }
 
 fn extract_str_array(s: &str, key: &str) -> Vec<String> {
     let pat = format!("{}:[", key);
-    let start = match s.find(&pat) { Some(i) => i + pat.len(), None => return Vec::new() };
+    let start = match s.find(&pat) {
+        Some(i) => i + pat.len(),
+        None => return Vec::new(),
+    };
     let rest = &s[start..];
-    let end = match rest.find(']') { Some(i) => i, None => return Vec::new() };
+    let end = match rest.find(']') {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
     let inner = rest[..end].trim();
-    if inner.is_empty() || inner == "\"\"" { return Vec::new(); }
+    if inner.is_empty() || inner == "\"\"" {
+        return Vec::new();
+    }
     // Parse comma-separated strings
     let mut results = Vec::new();
     let mut current = String::new();
@@ -146,10 +158,22 @@ fn extract_str_array(s: &str, key: &str) -> Vec<String> {
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' if !in_str => { in_str = true; }
-            '"' if in_str => { in_str = false; results.push(current.clone()); current.clear(); }
-            '\\' if in_str => { if let Some(escaped) = chars.next() { current.push(escaped); } }
-            _ if in_str => { current.push(c); }
+            '"' if !in_str => {
+                in_str = true;
+            }
+            '"' if in_str => {
+                in_str = false;
+                results.push(current.clone());
+                current.clear();
+            }
+            '\\' if in_str => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            _ if in_str => {
+                current.push(c);
+            }
             _ => {}
         }
     }
@@ -173,39 +197,60 @@ pub fn encode_binary(tile: &EncodedTile) -> [u8; BINARY_SIZE] {
     let tags_str = tile.tags.join(",");
     write_str(&mut buf, &mut offset, &tags_str, 20);
     let conf = tile.confidence as f32;
-    buf[offset..offset+4].copy_from_slice(&conf.to_le_bytes()); offset += 4;
+    buf[offset..offset + 4].copy_from_slice(&conf.to_le_bytes());
+    offset += 4;
     let ghost = tile.ghost_score as f32;
-    buf[offset..offset+4].copy_from_slice(&ghost.to_le_bytes()); offset += 4;
-    buf[offset..offset+4].copy_from_slice(&tile.use_count.to_le_bytes()); offset += 4;
+    buf[offset..offset + 4].copy_from_slice(&ghost.to_le_bytes());
+    offset += 4;
+    buf[offset..offset + 4].copy_from_slice(&tile.use_count.to_le_bytes());
     buf
 }
 
 /// Decode tile from 384-byte binary.
 pub fn decode_binary(bytes: &[u8]) -> Option<EncodedTile> {
-    if bytes.len() < BINARY_SIZE { return None; }
+    if bytes.len() < BINARY_SIZE {
+        return None;
+    }
     let mut offset = 0;
     let id = read_str(bytes, &mut offset, 64)?;
     let question = read_str(bytes, &mut offset, 128)?;
     let answer = read_str(bytes, &mut offset, 128)?;
     let domain = read_str(bytes, &mut offset, 32)?;
     let tags_str = read_str(bytes, &mut offset, 20)?;
-    let tags: Vec<String> = if tags_str.is_empty() { Vec::new() } else { tags_str.split(',').map(|s| s.to_string()).collect() };
-    let confidence = f32::from_le_bytes(bytes[offset..offset+4].try_into().ok()?) as f64; offset += 4;
-    let ghost_score = f32::from_le_bytes(bytes[offset..offset+4].try_into().ok()?) as f64; offset += 4;
-    let use_count = u32::from_le_bytes(bytes[offset..offset+4].try_into().ok()?);
-    Some(EncodedTile { id, question, answer, tags, domain, confidence, ghost_score, use_count })
+    let tags: Vec<String> = if tags_str.is_empty() {
+        Vec::new()
+    } else {
+        tags_str.split(',').map(|s| s.to_string()).collect()
+    };
+    let confidence = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as f64;
+    offset += 4;
+    let ghost_score = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as f64;
+    offset += 4;
+    let use_count = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+    Some(EncodedTile {
+        id,
+        question,
+        answer,
+        tags,
+        domain,
+        confidence,
+        ghost_score,
+        use_count,
+    })
 }
 
 fn write_str(buf: &mut [u8], offset: &mut usize, s: &str, max: usize) {
     let bytes = s.as_bytes();
     let len = bytes.len().min(max);
-    buf[*offset..*offset+len].copy_from_slice(&bytes[..len]);
+    buf[*offset..*offset + len].copy_from_slice(&bytes[..len]);
     *offset += max;
 }
 
 fn read_str(bytes: &[u8], offset: &mut usize, max: usize) -> Option<String> {
     let end = *offset + max;
-    if end > bytes.len() { return None; }
+    if end > bytes.len() {
+        return None;
+    }
     let slice = &bytes[*offset..end];
     let null_pos = slice.iter().position(|&b| b == 0).unwrap_or(max);
     let s = std::str::from_utf8(&slice[..null_pos]).ok()?.to_string();
@@ -239,29 +284,43 @@ fn base64_encode(data: &[u8]) -> String {
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64_CHARS[((triple >> 18) & 0x3F) as usize] as char);
         out.push(B64_CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 { out.push(B64_CHARS[((triple >> 6) & 0x3F) as usize] as char); } else { out.push('='); }
-        if chunk.len() > 2 { out.push(B64_CHARS[(triple & 0x3F) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 1 {
+            out.push(B64_CHARS[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_CHARS[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
     out
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim_end_matches('=');
-    if s.is_empty() { return Some(Vec::new()); }
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let chars: Vec<u8> = s.bytes().collect();
     let len = chars.len();
     let mut i = 0;
     while i < len {
-        let b0 = char_to_b64(chars[i])?; i += 1;
-        let b1 = char_to_b64(chars[i])?; i += 1;
-        out.push(((b0 << 2) | (b1 >> 4)) as u8);
+        let b0 = char_to_b64(chars[i])?;
+        i += 1;
+        let b1 = char_to_b64(chars[i])?;
+        i += 1;
+        out.push((b0 << 2) | (b1 >> 4));
         if i < len {
-            let b2 = char_to_b64(chars[i])?; i += 1;
-            out.push(((b1 << 4) | (b2 >> 2)) as u8);
+            let b2 = char_to_b64(chars[i])?;
+            i += 1;
+            out.push((b1 << 4) | (b2 >> 2));
             if i < len {
-                let b3 = char_to_b64(chars[i])?; i += 1;
-                out.push(((b2 << 6) | b3) as u8);
+                let b3 = char_to_b64(chars[i])?;
+                i += 1;
+                out.push((b2 << 6) | b3);
             }
         }
     }
@@ -269,12 +328,19 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn char_to_b64(c: u8) -> Option<u8> {
-    if c >= b'A' && c <= b'Z' { Some(c - b'A') }
-    else if c >= b'a' && c <= b'z' { Some(c - b'a' + 26) }
-    else if c >= b'0' && c <= b'9' { Some(c - b'0' + 52) }
-    else if c == b'+' { Some(62) }
-    else if c == b'/' { Some(63) }
-    else { None }
+    if c.is_ascii_uppercase() {
+        Some(c - b'A')
+    } else if c.is_ascii_lowercase() {
+        Some(c - b'a' + 26)
+    } else if c.is_ascii_digit() {
+        Some(c - b'0' + 52)
+    } else if c == b'+' {
+        Some(62)
+    } else if c == b'/' {
+        Some(63)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +348,14 @@ mod tests {
     use super::*;
 
     fn sample_tile() -> EncodedTile {
-        EncodedTile::new("pyth-t1", "What is a²+b²=c²?", "Pythagorean theorem", &["math", "geometry"], "math", 0.95)
+        EncodedTile::new(
+            "pyth-t1",
+            "What is a²+b²=c²?",
+            "Pythagorean theorem",
+            &["math", "geometry"],
+            "math",
+            0.95,
+        )
     }
 
     #[test]
