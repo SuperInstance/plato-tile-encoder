@@ -16,8 +16,10 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-plato-tile-encoder = "0.1"
+plato-tile-encoder = "0.2"
 ```
+
+Encoders return an error for what they cannot store (the binary record holds id 64, question 128, answer 128, domain 32 and tags 20 bytes); nothing is truncated.
 
 Zero external dependencies. Works with `cargo 1.75+`.
 
