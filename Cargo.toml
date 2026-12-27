@@ -1,9 +1,12 @@
 [package]
 name = "plato-tile-encoder"
-version = "0.1.0"
-description = "Tile serialization — JSON, 384-byte binary, and base64 codecs"
+version = "0.1.1"
+description = "Dependency-free codecs for a Q/A tile: compact JSON, fixed 384-byte binary, base64"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-tile-encoder"
 readme = "README.md"
+documentation = "https://docs.rs/plato-tile-encoder"
+keywords = ["tile", "codec", "base64", "json", "plato"]
+categories = ["encoding", "parser-implementations"]
 rust-version = "1.75"
