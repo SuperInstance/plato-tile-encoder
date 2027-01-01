@@ -16,23 +16,37 @@
 //! assert_eq!(bytes.len(), 384);
 //! let _b64 = encode_base64(&tile).unwrap();
 //! ```
+#![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
 
 use std::collections::HashMap;
 
-/// The canonical tile representation.
-#[derive(Debug, Clone)]
+/// A question/answer knowledge tile, the value every codec encodes.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EncodedTile {
+    /// Tile identifier. Binary field: 64 bytes.
     pub id: String,
+    /// Question text. Binary field: 128 bytes.
     pub question: String,
+    /// Answer text. Binary field: 128 bytes.
     pub answer: String,
+    /// Free-form tags. Binary field: 20 bytes total, comma-joined.
     pub tags: Vec<String>,
+    /// Domain label. Binary field: 32 bytes. JSON decode default `"general"`.
     pub domain: String,
+    /// Confidence; [`EncodedTile::new`] clamps to `[0, 1]`, direct field
+    /// writes are not checked. Binary: `f32` little-endian.
     pub confidence: f64,
+    /// Auxiliary score, unconstrained. Binary: `f32` little-endian.
     pub ghost_score: f64,
+    /// Usage counter. Binary: `u32` little-endian.
     pub use_count: u32,
 }
 
 impl EncodedTile {
+    /// Build a tile with `ghost_score = 0.0`, `use_count = 0`, and
+    /// `confidence = conf.clamp(0.0, 1.0)`. A NaN `conf` stays NaN
+    /// (`f64::clamp` propagates NaN). Never panics.
     pub fn new(id: &str, q: &str, a: &str, tags: &[&str], domain: &str, conf: f64) -> Self {
         Self {
             id: id.to_string(),
@@ -325,9 +339,23 @@ impl Parser<'_> {
 
 const BINARY_SIZE: usize = 384;
 
-/// Encode a tile to the 384-byte binary format, little-endian, NUL padded.
-/// Layout: id(64) + question(128) + answer(128) + domain(32) + tags(20, comma
-/// separated) + confidence(4) + ghost_score(4) + use_count(4) = 384
+/// Encode a tile into the fixed 384-byte layout:
+///
+/// | offset | bytes | field |
+/// |---|---|---|
+/// | 0 | 64 | `id`, UTF-8, NUL-padded |
+/// | 64 | 128 | `question` |
+/// | 192 | 128 | `answer` |
+/// | 320 | 32 | `domain` |
+/// | 352 | 20 | `tags.join(",")` |
+/// | 372 | 4 | `confidence` as `f32` LE |
+/// | 376 | 4 | `ghost_score` as `f32` LE |
+/// | 380 | 4 | `use_count` `u32` LE |
+///
+/// 64 + 128 + 128 + 32 + 20 + 4 + 4 + 4 = 384. Nothing is truncated: a
+/// string longer than its field, a field containing NUL, an empty tag or a
+/// tag containing `,` is refused with [`EncodeError`], as is a score that
+/// is not a finite `f32`.
 pub fn encode_binary(tile: &EncodedTile) -> Result<[u8; BINARY_SIZE], EncodeError> {
     if tile.tags.iter().any(|t| t.is_empty() || t.contains(',')) {
         return Err(EncodeError::Unstorable("tags"));

@@ -6,4 +6,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-tile-encoder"
 readme = "README.md"
+documentation = "https://docs.rs/plato-tile-encoder"
+keywords = ["tile", "codec", "base64", "json", "plato"]
+categories = ["encoding", "parser-implementations"]
 rust-version = "1.75"
