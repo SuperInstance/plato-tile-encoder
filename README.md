@@ -1,13 +1,13 @@
 # plato-tile-encoder
 
 Three dependency-free codecs for one question/answer tile type,
-`EncodedTile`: compact JSON (lossless up to six decimal places), a fixed
-384-byte little-endian binary record (lossy: truncating), and standard
-base64 of that record (always 512 characters).
+`EncodedTile`: compact JSON (lossless), a fixed 384-byte little-endian
+binary record (lossless, or refused), and standard base64 of that record
+(always 512 characters).
 
 ```toml
 [dependencies]
-plato-tile-encoder = "0.1.1"
+plato-tile-encoder = "0.2.0"
 ```
 
 ## Why it exists
@@ -16,13 +16,43 @@ How do you move a knowledge tile between processes without pulling in
 `serde`, and get a record of known, fixed size? This crate hand-rolls
 exactly three formats for exactly one struct. It is deliberately **not**:
 
-- a general JSON library — `decode_json` reads this crate's own compact
-  output; JSON with whitespace around `:` or a different shape is
-  refused (`None`). Use [`serde_json`](https://crates.io/crates/serde_json)
-  for arbitrary JSON;
+- a general JSON library — `decode_json` reads one JSON object for this
+  one struct; JSON with a different shape is refused (`None`). Use
+  [`serde_json`](https://crates.io/crates/serde_json) for arbitrary JSON;
 - a general base64 library — standard alphabet only, no URL-safe
   variant, no streaming. Use [`base64`](https://crates.io/crates/base64);
 - a schema-evolution format — the binary layout has no version byte.
+
+## Corrections in the 0.2 line
+
+The 0.2.0 line changes six behaviours; each is pinned by a test in
+`tests/codecs.rs`:
+
+1. **The encoders refuse instead of losing data.**
+   `encode_json`, `encode_binary` and `encode_base64` return
+   `Result<_, EncodeError>`. Before, a long field was silently cut (and
+   could become undecodable), a comma inside a tag split it, and a NaN
+   confidence produced invalid JSON.
+2. **A field that does not fit is refused.** A string longer than its
+   binary field is `EncodeError::TooLong`; a field containing NUL, an
+   empty tag or a tag containing `,` is `EncodeError::Unstorable`; a
+   score that is not a finite `f32` is `EncodeError::NotFinite`.
+   Nothing is truncated, ever.
+3. **`decode_json` is a strict JSON reader.** It accepts whitespace
+   around `:` and inside the object, reads every JSON escape
+   (`\\"`, `\\\\`, `\\/`, `\\n`, `\\r`, `\\t`, `\\b`,
+   `\\f`, `\\uXXXX` including surrogate pairs), and returns `None`
+   for malformed input, a repeated key, a known field of the wrong type,
+   trailing text, a `use_count` that is not a whole number in range, or
+   a `tags` value that is not an array of strings. Unknown fields are
+   ignored.
+4. **`decode_binary` needs exactly 384 bytes** and refuses a record
+   whose padding is not clean.
+5. **`decode_base64` no longer panics** on short input (an unpadded
+   length of 1 mod 4).
+6. **JSON numbers keep their precision.** Floats are printed with Rust's
+   `{:?}` (shortest round-trip form), not rounded to six decimals, so a
+   JSON round trip is exact instead of accurate to 5e-7.
 
 ## Theory
 
@@ -40,25 +70,25 @@ zeroes `ghost_score` and `use_count`. Direct field writes are unchecked.
 
 `encode_json` writes one line, no whitespace, keys in the fixed order
 `id, question, answer, tags, domain, confidence, ghost_score,
-use_count`. Floats use Rust `{:.6}`. Strings escape `"` `\` `\n` `\r`
-`\t` and every other char below U+0020 as `\u00XX`.
+use_count`. Floats use Rust `{:?}`. Strings escape `"` `\\` `\\n`
+`\\r` `\\t` and every other char below U+0020 as `\\u00XX`.
 
 **Invariant (round trip).** For every tile `t` with finite floats,
-`decode_json(&encode_json(&t))` equals `t` in all string, tag and
-`use_count` fields, and in each float to within 5·10⁻⁷ (rounding to six
-decimals). Pinned for control characters, quotes, `]` and `,` inside
-tags, and newlines.
+`decode_json(&encode_json(&t).unwrap())` equals `t` in every field,
+floats included. Pinned for control characters, quotes, `]` and `,`
+inside tags, and newlines, over 2 000 seeded random tiles.
 
-**Why the key search is sound on its own output.** Inside an encoded
-string every `"` is preceded by `\`. The search pattern `"key":` needs a
-quote preceded by a letter, so it can only match a real key.
+Encoder contract: `Err(EncodeError::NotFinite)` when `confidence` or
+`ghost_score` is not finite.
 
-Decoder contract: `None` if `id`, `question` or `answer` is missing,
-unterminated, or contains a bad escape. Missing optional keys default to
-`domain = "general"`, `confidence = 0.5`, `ghost_score = 0.0`,
-`use_count = 0`, `tags = []`. `use_count` is parsed as `f64` then cast
-`as u32`, which saturates (negative → 0). `\uXXXX` that is not a Unicode
-scalar value (a lone surrogate) decodes as U+FFFD.
+Decoder contract: `None` when the text is not a JSON object, when
+`id`, `question` or `answer` is missing or has the wrong type, when a
+key repeats, when anything follows the object, when `use_count` is not a
+whole number in `0..=u32::MAX`, or when `tags` is not an array of
+strings. Missing optional keys default to `domain = "general"`,
+`confidence = 0.5`, `ghost_score = 0.0`, `use_count = 0`,
+`tags = []`. A `\\uXXXX` escape that is not a Unicode scalar value is
+refused rather than replaced.
 
 ### Binary codec (384 bytes)
 
@@ -73,15 +103,19 @@ scalar value (a lone surrogate) decodes as U+FFFD.
 | 376 | 4 | `ghost_score` as `f32` LE |
 | 380 | 4 | `use_count` `u32` LE |
 
-64 + 128 + 128 + 32 + 20 + 4 + 4 + 4 = 384. A string longer than its
-field is cut to the longest prefix that fits **and ends on a UTF-8
-character boundary**, so the decoder always gets valid UTF-8 back.
-Decoding reads each field up to its first NUL.
+64 + 128 + 128 + 32 + 20 + 4 + 4 + 4 = 384. **Nothing is truncated.** A
+string longer than its field is refused with `EncodeError::TooLong`; a
+field containing NUL, an empty tag, or a tag containing `,` is refused
+with `EncodeError::Unstorable`; a score that is not a finite `f32` is
+refused with `EncodeError::NotFinite`. Decoding reads each field up to
+its first NUL and refuses the record if any byte after that NUL is
+non-zero.
 
-**Invariant (fixed-point).** If every string fits its field, contains no
-NUL, no tag is empty or contains `,`, and the floats are exactly representable as `f32`, then
-`decode_binary(&encode_binary(&t)) == Some(t)`. Outside those
-conditions the record is lossy by design.
+**Invariant (fixed point).** If every string fits its field, contains no
+NUL, no tag is empty or contains `,`, and the floats are exactly
+representable as `f32`, then
+`decode_binary(&encode_binary(&t).unwrap()) == Some(t)`. Outside those
+conditions the encoder refuses rather than losing data.
 
 ### Base64 codec
 
@@ -96,75 +130,73 @@ missing trailing `=` and rejects any other character (whitespace,
 three record bytes `74 31 00` in base64 are `dDEA` (011101 000011
 000100 000000 → `d D E A`).
 
-```rust
+```text
 use plato_tile_encoder::*;
 
 let t = EncodedTile::new("t1", "Q", "A", &["math", "geo"], "math", 0.9);
 
-let json = encode_json(&t);
+let json = encode_json(&t).unwrap();
 assert_eq!(
     json,
-    r#"{"id":"t1","question":"Q","answer":"A","tags":["math","geo"],"domain":"math","confidence":0.900000,"ghost_score":0.000000,"use_count":0}"#
+    r#"{"id":"t1","question":"Q","answer":"A","tags":["math","geo"],"domain":"math","confidence":0.9,"ghost_score":0.0,"use_count":0}"#
 );
 assert_eq!(decode_json(&json).unwrap().tags, vec!["math", "geo"]);
 
-let bin = encode_binary(&t);
+let bin = encode_binary(&t).unwrap();
 assert_eq!(bin.len(), 384);
 let back = decode_binary(&bin).unwrap();
 assert_eq!(back.id, "t1");
 assert!((back.confidence - 0.9).abs() < 1e-7); // f32 rounding
 
-let b64 = encode_base64(&t);
+let b64 = encode_base64(&t).unwrap();
 assert_eq!(b64.len(), 512);
 assert!(b64.starts_with("dDEA"));
 assert_eq!(decode_base64(&b64).unwrap().question, "Q");
 
-// Truncation: 100 × "é" is 200 bytes; the 128-byte field keeps 64 chars.
+// A field that does not fit is refused, never cut.
 let long = EncodedTile::new("t", &"é".repeat(100), "A", &[], "d", 0.5);
-assert_eq!(decode_binary(&encode_binary(&long)).unwrap().question.chars().count(), 64);
+assert!(encode_binary(&long).is_err());
 
-// Refusals are None, never panics.
+// Refusals are an error or None, never a panic.
 assert!(decode_base64("A").is_none());
 assert!(decode_binary(&[0u8; 100]).is_none());
-assert!(decode_json(r#"{"id": "x","question":"q","answer":"a"}"#).is_none());
+assert!(decode_json(r#"{"id": "x","question":"q","answer":"a"}"#).is_some());
 ```
 
 ## API guide
 
-No function in this crate panics. All decoders return `Option`.
+No function in this crate panics. Decoders return `Option`, encoders
+return `Result`.
 
 | Signature | Failure mode |
 |---|---|
 | `EncodedTile::new(id: &str, q: &str, a: &str, tags: &[&str], domain: &str, conf: f64) -> EncodedTile` | none; clamps `conf` |
-| `encode_json(tile: &EncodedTile) -> String` | none |
-| `decode_json(s: &str) -> Option<EncodedTile>` | `None`: missing/unterminated/bad-escape `id`, `question`, `answer`; whitespace before a value |
-| `encode_binary(tile: &EncodedTile) -> [u8; 384]` | none; truncates |
-| `decode_binary(bytes: &[u8]) -> Option<EncodedTile>` | `None`: `len < 384`, or a field is invalid UTF-8; bytes past 384 ignored |
-| `encode_base64(tile: &EncodedTile) -> String` | none; 512 chars |
-| `decode_base64(s: &str) -> Option<EncodedTile>` | `None`: non-alphabet char, `len % 4 == 1` after stripping `=`, or `decode_binary` fails |
+| `encode_json(tile: &EncodedTile) -> Result<String, EncodeError>` | `Err(NotFinite)`: confidence or ghost_score is not finite |
+| `decode_json(s: &str) -> Option<EncodedTile>` | `None`: not a JSON object, missing or wrongly typed `id`/`question`/`answer`, repeated key, trailing text, `use_count` not a whole number in range, `tags` not an array of strings |
+| `encode_binary(tile: &EncodedTile) -> Result<[u8; 384], EncodeError>` | `Err(TooLong)`, `Err(Unstorable)`, `Err(NotFinite)`; nothing is truncated |
+| `decode_binary(bytes: &[u8]) -> Option<EncodedTile>` | `None`: `len != 384`, a field is invalid UTF-8, bytes after a field's first NUL, a score is not finite |
+| `encode_base64(tile: &EncodedTile) -> Result<String, EncodeError>` | the same refusals as `encode_binary`; 512 characters on success |
+| `decode_base64(s: &str) -> Option<EncodedTile>` | `None`: non-alphabet character, `len % 4 == 1` after stripping `=`, or `decode_binary` fails |
 
 `EncodedTile` derives `Debug`, `Clone`, `PartialEq`. All operations are
 O(total string length).
 
 ## Honest limitations
 
-- Binary is lossy: 64/128/128/32-byte string fields, a 20-byte tags
-  field (tags cut mid-word, tags containing `,` split), `f64 → f32`,
-  strings truncated at the first NUL.
+- The binary record keeps `confidence` and `ghost_score` as `f32`, so
+  those two lose precision there. That is a property of the 384-byte
+  layout, not of the codec.
 - No version or magic byte in the binary record; a 384-byte buffer of
   anything that happens to be valid UTF-8 decodes "successfully".
-- `decode_json` is not a JSON parser: whitespace, reordered nesting,
-  or the same key appearing earlier in an unrelated position (in foreign
-  JSON) can mislead it. Non-finite floats encode as `NaN`/`inf`, which
-  is not valid JSON (the decoder accepts them back).
-- Earlier documentation claimed compatibility with a
-  "plato-tile-bridge C struct format"; this crate contains no such
-  definition to check against, so the claim was removed.
+- `decode_json` reads one struct, not arbitrary JSON: there are no
+  `serde` derives and no nested objects are returned.
+- A NaN or infinite confidence cannot be encoded at all — there is no
+  JSON representation the crate will write for it.
 
 Errors corrected in 0.1.1 (each pinned in `tests/textbook_invariants.rs`):
 `decode_base64` panicked (out-of-bounds index) on inputs whose unpadded
 length is ≡ 1 mod 4; binary truncation split multi-byte UTF-8
-characters so the tile became undecodable; JSON `\uXXXX` escapes (which
+characters so the tile became undecodable; JSON `\\uXXXX` escapes (which
 the encoder itself writes for control characters) decoded as literal
 hex digits; tag strings lost their escapes and a `]` inside a tag ended
 the array; the layout doc gave the tags field as 24 bytes (it is 20).
@@ -173,11 +205,11 @@ the array; the layout doc gave the tags field as 24 bytes (it is 20).
 
 - Need to parse arbitrary JSON or derive codecs for your own structs?
   Use [`serde_json`](https://crates.io/crates/serde_json) — this crate
-  reads only its own compact output for one struct.
+  reads one JSON object for one struct.
 - Need dependency tracking between tiles once decoded? Use
   [plato-tile-cascade](https://github.com/SuperInstance/plato-tile-cascade).
-- Need to split a long answer into several tiles instead of truncating
-  it to 128 bytes? Use
+- Need to split a long answer into several tiles instead of having it
+  refused for not fitting the 128-byte binary field? Use
   [plato-tile-split](https://github.com/SuperInstance/plato-tile-split)
   before encoding.
 - Need bulk import/export of many tiles? Use
@@ -201,12 +233,12 @@ so each piece fits the 128-byte binary fields → build `EncodedTile`s →
   header in a new function (keep the 384-byte format unchanged). Done
   when a test shows `decode_binary_v2` rejects a v1 record and accepts
   its own output.
-- **Truncation report.** Add `fn binary_is_lossless(t: &EncodedTile)
+- **A lossless predicate.** Add `fn binary_is_lossless(t: &EncodedTile)
   -> bool` that returns `true` iff the fixed-point invariant's
   conditions hold; pin with one passing and one failing case per field.
-- **Whitespace-tolerant JSON.** Allow optional ASCII whitespace after
-  `:` in `extract_str`/`extract_f64`/`extract_str_array`; pin that a
-  pretty-printed version of the README JSON decodes to the same tile.
+- **Schema tags.** Add a codec that names its fields, for callers that
+  cannot rely on the fixed order. Pin: a tag-ordered record decodes to
+  the same tile.
 
 ## References
 

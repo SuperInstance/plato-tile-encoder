@@ -1,5 +1,25 @@
+//! plato-tile-encoder — Tile encoding/decoding
+//!
+//! Multiple codecs: JSON (hand-rolled), binary (384-byte fixed layout), base64 of
+//! the binary record.
+//!
+//! Encoders refuse what they cannot store; nothing is truncated. The binary record
+//! keeps `confidence` and `ghost_score` as `f32`, so they lose precision there.
+//!
+//! ```rust
+//! use plato_tile_encoder::{decode_json, encode_base64, encode_binary, encode_json, EncodedTile};
+//!
+//! let tile = EncodedTile::new("id", "Q?", "A!", &["math"], "math", 0.9);
+//! let json = encode_json(&tile).unwrap();
+//! let _back = decode_json(&json).unwrap();
+//! let bytes = encode_binary(&tile).unwrap();
+//! assert_eq!(bytes.len(), 384);
+//! let _b64 = encode_base64(&tile).unwrap();
+//! ```
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+
+use std::collections::HashMap;
 
 /// A question/answer knowledge tile, the value every codec encodes.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +61,30 @@ impl EncodedTile {
     }
 }
 
+/// Why a tile could not be encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// `confidence` or `ghost_score` is NaN or infinite (or too large for `f32`).
+    NotFinite(&'static str),
+    /// The field needs more bytes than the binary record has for it.
+    TooLong(&'static str),
+    /// The field cannot be stored in the binary record: it contains NUL, or it is
+    /// a tag that is empty or contains a comma.
+    Unstorable(&'static str),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFinite(n) => write!(f, "{n} is not a finite number"),
+            Self::TooLong(n) => write!(f, "{n} is too long for the binary record"),
+            Self::Unstorable(n) => write!(f, "{n} cannot be stored in the binary record"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
 // ── JSON Codec (hand-rolled, no serde) ─────────────────────────────
 
 fn escape_json(s: &str) -> String {
@@ -59,19 +103,21 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-/// Encode a tile as one line of compact JSON (no whitespace), keys in
-/// the fixed order `id, question, answer, tags, domain, confidence,
-/// ghost_score, use_count`. Floats are printed with `{:.6}` (six decimal
-/// places), so `confidence` round-trips to within 5e-7. Control
-/// characters below U+0020 are escaped. Never panics.
-pub fn encode_json(tile: &EncodedTile) -> String {
+/// Encode tile to a JSON string.
+pub fn encode_json(tile: &EncodedTile) -> Result<String, EncodeError> {
+    if !tile.confidence.is_finite() {
+        return Err(EncodeError::NotFinite("confidence"));
+    }
+    if !tile.ghost_score.is_finite() {
+        return Err(EncodeError::NotFinite("ghost_score"));
+    }
     let tags: Vec<String> = tile
         .tags
         .iter()
         .map(|t| format!("\"{}\"", escape_json(t)))
         .collect();
-    format!(
-        r#"{{"id":"{}","question":"{}","answer":"{}","tags":[{}],"domain":"{}","confidence":{:.6},"ghost_score":{:.6},"use_count":{}}}"#,
+    Ok(format!(
+        r#"{{"id":"{}","question":"{}","answer":"{}","tags":[{}],"domain":"{}","confidence":{:?},"ghost_score":{:?},"use_count":{}}}"#,
         escape_json(&tile.id),
         escape_json(&tile.question),
         escape_json(&tile.answer),
@@ -80,28 +126,52 @@ pub fn encode_json(tile: &EncodedTile) -> String {
         tile.confidence,
         tile.ghost_score,
         tile.use_count
-    )
+    ))
 }
 
-/// Decode the compact JSON written by [`encode_json`].
-///
-/// This is a key-search decoder, not a general JSON parser: it finds the
-/// first occurrence of `"key":` with **no whitespace around the colon**.
-/// Returns `None` if `id`, `question` or `answer` is missing or is an
-/// unterminated / badly escaped string. Missing optional keys default to
-/// `domain = "general"`, `confidence = 0.5`, `ghost_score = 0.0`,
-/// `use_count = 0`, `tags = []`; a malformed tags array decodes as `[]`.
-/// `use_count` is read as `f64` and cast with `as u32` (saturating,
-/// negatives become 0).
+/// Decode a tile from a JSON object. `id`, `question` and `answer` are required.
+/// Returns `None` for text that is not valid JSON, a repeated key, or a known
+/// field of the wrong type. Unknown fields are ignored.
 pub fn decode_json(s: &str) -> Option<EncodedTile> {
-    let id = extract_str(s, "\"id\"")?;
-    let question = extract_str(s, "\"question\"")?;
-    let answer = extract_str(s, "\"answer\"")?;
-    let domain = extract_str(s, "\"domain\"").unwrap_or_else(|| "general".to_string());
-    let confidence = extract_f64(s, "\"confidence\"").unwrap_or(0.5);
-    let ghost_score = extract_f64(s, "\"ghost_score\"").unwrap_or(0.0);
-    let use_count = extract_f64(s, "\"use_count\"").unwrap_or(0.0) as u32;
-    let tags = extract_str_array(s, "\"tags\"");
+    let mut p = Parser { s, at: 0 };
+    let Value::Object(mut map) = p.value(0)? else {
+        return None;
+    };
+    p.space();
+    if p.at != s.len() {
+        return None;
+    }
+    let mut text = |key: &str, default: Option<&str>| match map.remove(key) {
+        Some(Value::Str(v)) => Some(v),
+        None => default.map(str::to_string),
+        _ => None,
+    };
+    let id = text("id", None)?;
+    let question = text("question", None)?;
+    let answer = text("answer", None)?;
+    let domain = text("domain", Some("general"))?;
+    let mut number = |key: &str, default: f64| match map.remove(key) {
+        Some(Value::Num(v)) => Some(v),
+        None => Some(default),
+        _ => None,
+    };
+    let confidence = number("confidence", 0.5)?;
+    let ghost_score = number("ghost_score", 0.0)?;
+    let uses = number("use_count", 0.0)?;
+    if uses.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&uses) {
+        return None;
+    }
+    let tags = match map.remove("tags") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .map(|v| match v {
+                Value::Str(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
     Some(EncodedTile {
         id,
         question,
@@ -110,79 +180,158 @@ pub fn decode_json(s: &str) -> Option<EncodedTile> {
         domain,
         confidence,
         ghost_score,
-        use_count,
+        use_count: uses as u32,
     })
 }
 
-/// Read a JSON string body from `chars`, which must be positioned just
-/// after the opening quote. Consumes through the closing quote. Decodes
-/// `\" \\ \/ \n \r \t \b \f \uXXXX`; a `\u` escape that is not a
-/// Unicode scalar value (e.g. a lone surrogate) becomes U+FFFD. Returns
-/// `None` on an unterminated string or a malformed escape.
-fn read_json_string(chars: &mut std::str::Chars<'_>) -> Option<String> {
-    let mut out = String::new();
-    loop {
-        let c = chars.next()?;
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000c}'),
-                'u' => {
-                    let mut code = 0u32;
-                    for _ in 0..4 {
-                        code = code * 16 + chars.next()?.to_digit(16)?;
-                    }
-                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+enum Value {
+    Str(String),
+    Num(f64),
+    Array(Vec<Value>),
+    Object(HashMap<String, Value>),
+    Other,
+}
+
+/// Nesting allowed in unknown fields.
+const MAX_DEPTH: u32 = 32;
+
+struct Parser<'a> {
+    s: &'a str,
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        let rest = &self.s[self.at..];
+        self.at += rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        self.space();
+        let found = self.s[self.at..].starts_with(token);
+        if found {
+            self.at += token.len();
+        }
+        found
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.s[self.at..].chars().next()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+
+    fn value(&mut self, depth: u32) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        if self.eat("{") {
+            let mut map = HashMap::new();
+            if self.eat("}") {
+                return Some(Value::Object(map));
+            }
+            loop {
+                if !self.eat("\"") {
+                    return None;
                 }
-                _ => return None,
-            },
-            c => out.push(c),
+                let key = self.string()?;
+                if !self.eat(":") {
+                    return None;
+                }
+                if map.insert(key, self.value(depth + 1)?).is_some() {
+                    return None;
+                }
+                if self.eat("}") {
+                    return Some(Value::Object(map));
+                }
+                if !self.eat(",") {
+                    return None;
+                }
+            }
+        }
+        if self.eat("[") {
+            let mut items = Vec::new();
+            if self.eat("]") {
+                return Some(Value::Array(items));
+            }
+            loop {
+                items.push(self.value(depth + 1)?);
+                if self.eat("]") {
+                    return Some(Value::Array(items));
+                }
+                if !self.eat(",") {
+                    return None;
+                }
+            }
+        }
+        if self.eat("\"") {
+            return self.string().map(Value::Str);
+        }
+        if self.eat("true") || self.eat("false") || self.eat("null") {
+            return Some(Value::Other);
+        }
+        self.number()
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        let rest = &self.s[self.at..];
+        let len = rest
+            .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+            .unwrap_or(rest.len());
+        let text = &rest[..len];
+        if !text.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+            return None;
+        }
+        let n: f64 = text.parse().ok()?;
+        self.at += len;
+        n.is_finite().then_some(Value::Num(n))
+    }
+
+    /// The rest of a string whose opening quote has been read.
+    fn string(&mut self) -> Option<String> {
+        let mut out = String::new();
+        loop {
+            match self.next_char()? {
+                '"' => return Some(out),
+                '\\' => out.push(match self.next_char()? {
+                    c @ ('"' | '\\' | '/') => c,
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => self.unicode()?,
+                    _ => return None,
+                }),
+                c if c < ' ' => return None,
+                c => out.push(c),
+            }
         }
     }
-}
 
-fn extract_str(s: &str, key: &str) -> Option<String> {
-    let pat = format!("{}:\"", key);
-    let start = s.find(&pat)?;
-    let mut chars = s[start + pat.len()..].chars();
-    read_json_string(&mut chars)
-}
-
-fn extract_f64(s: &str, key: &str) -> Option<f64> {
-    let pat = format!("{}:", key);
-    let start = s.find(&pat)?;
-    let rest = &s[start + pat.len()..];
-    let end = rest.find([',', '}'])?;
-    rest[..end].trim().parse().ok()
-}
-
-/// Parse `"key":[ "a", "b" ]`. Missing key or malformed array → empty vec.
-fn extract_str_array(s: &str, key: &str) -> Vec<String> {
-    let pat = format!("{}:[", key);
-    let start = match s.find(&pat) {
-        Some(i) => i + pat.len(),
-        None => return Vec::new(),
-    };
-    let mut chars = s[start..].chars();
-    let mut results = Vec::new();
-    loop {
-        match chars.next() {
-            Some(']') | None => return results,
-            Some('"') => match read_json_string(&mut chars) {
-                Some(t) => results.push(t),
-                None => return Vec::new(),
-            },
-            Some(',') => {}
-            Some(c) if c.is_whitespace() => {}
-            Some(_) => return Vec::new(),
+    fn hex4(&mut self) -> Option<u32> {
+        let digits = self.s.get(self.at..self.at + 4)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
+        self.at += 4;
+        u32::from_str_radix(digits, 16).ok()
+    }
+
+    fn unicode(&mut self) -> Option<char> {
+        let first = self.hex4()?;
+        if !(0xD800..0xDC00).contains(&first) {
+            return char::from_u32(first);
+        }
+        if !self.s[self.at..].starts_with("\\u") {
+            return None;
+        }
+        self.at += 2;
+        let second = self.hex4()?;
+        if !(0xDC00..0xE000).contains(&second) {
+            return None;
+        }
+        char::from_u32(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00))
     }
 }
 
@@ -194,7 +343,7 @@ const BINARY_SIZE: usize = 384;
 ///
 /// | offset | bytes | field |
 /// |---|---|---|
-/// | 0 | 64 | `id` (UTF-8, NUL-padded) |
+/// | 0 | 64 | `id`, UTF-8, NUL-padded |
 /// | 64 | 128 | `question` |
 /// | 192 | 128 | `answer` |
 /// | 320 | 32 | `domain` |
@@ -203,36 +352,52 @@ const BINARY_SIZE: usize = 384;
 /// | 376 | 4 | `ghost_score` as `f32` LE |
 /// | 380 | 4 | `use_count` `u32` LE |
 ///
-/// Strings longer than their field are truncated to the longest prefix
-/// that fits and ends on a UTF-8 character boundary. Lossy: truncation,
-/// `f64 → f32`, and tags containing `,` do not survive. Never panics.
-pub fn encode_binary(tile: &EncodedTile) -> [u8; BINARY_SIZE] {
+/// 64 + 128 + 128 + 32 + 20 + 4 + 4 + 4 = 384. Nothing is truncated: a
+/// string longer than its field, a field containing NUL, an empty tag or a
+/// tag containing `,` is refused with [`EncodeError`], as is a score that
+/// is not a finite `f32`.
+pub fn encode_binary(tile: &EncodedTile) -> Result<[u8; BINARY_SIZE], EncodeError> {
+    if tile.tags.iter().any(|t| t.is_empty() || t.contains(',')) {
+        return Err(EncodeError::Unstorable("tags"));
+    }
+    let tags = tile.tags.join(",");
     let mut buf = [0u8; BINARY_SIZE];
     let mut offset = 0;
-    write_str(&mut buf, &mut offset, &tile.id, 64);
-    write_str(&mut buf, &mut offset, &tile.question, 128);
-    write_str(&mut buf, &mut offset, &tile.answer, 128);
-    write_str(&mut buf, &mut offset, &tile.domain, 32);
-    // tags: comma-separated, 20 bytes
-    let tags_str = tile.tags.join(",");
-    write_str(&mut buf, &mut offset, &tags_str, 20);
-    let conf = tile.confidence as f32;
-    buf[offset..offset + 4].copy_from_slice(&conf.to_le_bytes());
-    offset += 4;
-    let ghost = tile.ghost_score as f32;
-    buf[offset..offset + 4].copy_from_slice(&ghost.to_le_bytes());
-    offset += 4;
+    for (name, text, width) in [
+        ("id", tile.id.as_str(), 64),
+        ("question", &tile.question, 128),
+        ("answer", &tile.answer, 128),
+        ("domain", &tile.domain, 32),
+        ("tags", &tags, 20),
+    ] {
+        if text.contains('\0') {
+            return Err(EncodeError::Unstorable(name));
+        }
+        if text.len() > width {
+            return Err(EncodeError::TooLong(name));
+        }
+        buf[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+        offset += width;
+    }
+    for (name, value) in [
+        ("confidence", tile.confidence),
+        ("ghost_score", tile.ghost_score),
+    ] {
+        let value = value as f32;
+        if !value.is_finite() {
+            return Err(EncodeError::NotFinite(name));
+        }
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        offset += 4;
+    }
     buf[offset..offset + 4].copy_from_slice(&tile.use_count.to_le_bytes());
-    buf
+    Ok(buf)
 }
 
-/// Decode the layout written by [`encode_binary`].
-///
-/// Returns `None` if `bytes.len() < 384` or a string field (up to its
-/// first NUL) is not valid UTF-8. Bytes beyond 384 are ignored. An empty
-/// tags field decodes as `[]`; otherwise it is split on `,`.
+/// Decode a tile from exactly 384 bytes. Returns `None` for any other length, text
+/// that is not UTF-8, bytes after a field's first NUL, or a score that is not finite.
 pub fn decode_binary(bytes: &[u8]) -> Option<EncodedTile> {
-    if bytes.len() < BINARY_SIZE {
+    if bytes.len() != BINARY_SIZE {
         return None;
     }
     let mut offset = 0;
@@ -251,6 +416,9 @@ pub fn decode_binary(bytes: &[u8]) -> Option<EncodedTile> {
     let ghost_score = f32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as f64;
     offset += 4;
     let use_count = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?);
+    if !confidence.is_finite() || !ghost_score.is_finite() {
+        return None;
+    }
     Some(EncodedTile {
         id,
         question,
@@ -263,45 +431,24 @@ pub fn decode_binary(bytes: &[u8]) -> Option<EncodedTile> {
     })
 }
 
-/// Write `s` into a `max`-byte NUL-padded field, truncated to the longest
-/// prefix that fits **and ends on a UTF-8 character boundary**.
-fn write_str(buf: &mut [u8], offset: &mut usize, s: &str, max: usize) {
-    let bytes = s.as_bytes();
-    let mut len = bytes.len().min(max);
-    while !s.is_char_boundary(len) {
-        len -= 1;
-    }
-    buf[*offset..*offset + len].copy_from_slice(&bytes[..len]);
-    *offset += max;
-}
-
-fn read_str(bytes: &[u8], offset: &mut usize, max: usize) -> Option<String> {
-    let end = *offset + max;
-    if end > bytes.len() {
+fn read_str(bytes: &[u8], offset: &mut usize, width: usize) -> Option<String> {
+    let slice = bytes.get(*offset..*offset + width)?;
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(width);
+    if slice[end..].iter().any(|&b| b != 0) {
         return None;
     }
-    let slice = &bytes[*offset..end];
-    let null_pos = slice.iter().position(|&b| b == 0).unwrap_or(max);
-    let s = std::str::from_utf8(&slice[..null_pos]).ok()?.to_string();
-    *offset = end;
-    Some(s)
+    *offset += width;
+    String::from_utf8(slice[..end].to_vec()).ok()
 }
 
 // ── Base64 Codec ───────────────────────────────────────────────────
 
-/// [`encode_binary`] then standard base64 (RFC 4648 §4 alphabet, `=`
-/// padded): always 512 characters. Never panics.
-pub fn encode_base64(tile: &EncodedTile) -> String {
-    let bytes = encode_binary(tile);
-    base64_encode(&bytes)
+/// Encode tile to base64 string (binary format, base64 encoded).
+pub fn encode_base64(tile: &EncodedTile) -> Result<String, EncodeError> {
+    Ok(base64_encode(&encode_binary(tile)?))
 }
 
-/// Standard-alphabet base64 decode, then [`decode_binary`].
-///
-/// Trailing `=` are optional. Returns `None` on a character outside
-/// `A–Z a–z 0–9 + /` (including whitespace and URL-safe `-_`), on a
-/// length that leaves one dangling sextet (`len % 4 == 1` after stripping
-/// padding), or when the decoded bytes fail [`decode_binary`].
+/// Decode tile from base64 string.
 pub fn decode_base64(s: &str) -> Option<EncodedTile> {
     let bytes = base64_decode(s)?;
     decode_binary(&bytes)
@@ -333,37 +480,28 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Accepts standard base64, padded or not; `None` for anything else.
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim_end_matches('=');
-    if s.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let chars: Vec<u8> = s.bytes().collect();
-    let len = chars.len();
-    // A single leftover sextet cannot encode a whole byte.
-    if len % 4 == 1 {
+    let body = s.trim_end_matches('=');
+    let padding = s.len() - body.len();
+    if body.len() > BINARY_SIZE * 2
+        || body.len() % 4 == 1
+        || (padding > 0 && (padding > 2 || s.len() % 4 != 0))
+    {
         return None;
     }
-    let mut i = 0;
-    while i < len {
-        let b0 = char_to_b64(chars[i])?;
-        i += 1;
-        let b1 = char_to_b64(chars[i])?;
-        i += 1;
-        out.push((b0 << 2) | (b1 >> 4));
-        if i < len {
-            let b2 = char_to_b64(chars[i])?;
-            i += 1;
-            out.push((b1 << 4) | (b2 >> 2));
-            if i < len {
-                let b3 = char_to_b64(chars[i])?;
-                i += 1;
-                out.push((b2 << 6) | b3);
-            }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let (mut bits, mut have) = (0u32, 0);
+    for c in body.bytes() {
+        bits = (bits << 6) | u32::from(char_to_b64(c)?);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
         }
     }
-    Some(out)
+    (bits == 0).then_some(out)
 }
 
 fn char_to_b64(c: u8) -> Option<u8> {
@@ -400,7 +538,7 @@ mod tests {
     #[test]
     fn test_json_roundtrip() {
         let tile = sample_tile();
-        let json = encode_json(&tile);
+        let json = encode_json(&tile).unwrap();
         let back = decode_json(&json).unwrap();
         assert_eq!(back.id, tile.id);
         assert_eq!(back.question, tile.question);
@@ -413,7 +551,7 @@ mod tests {
     #[test]
     fn test_json_escape() {
         let tile = EncodedTile::new("x", "line1\nline2", "tab\there", &[], "d", 0.5);
-        let json = encode_json(&tile);
+        let json = encode_json(&tile).unwrap();
         assert!(json.contains("\\n"));
         assert!(json.contains("\\t"));
         let back = decode_json(&json).unwrap();
@@ -423,14 +561,14 @@ mod tests {
 
     #[test]
     fn test_binary_size() {
-        let bytes = encode_binary(&sample_tile());
+        let bytes = encode_binary(&sample_tile()).unwrap();
         assert_eq!(bytes.len(), 384);
     }
 
     #[test]
     fn test_binary_roundtrip() {
         let tile = sample_tile();
-        let bytes = encode_binary(&tile);
+        let bytes = encode_binary(&tile).unwrap();
         let back = decode_binary(&bytes).unwrap();
         assert_eq!(back.id, tile.id);
         assert_eq!(back.question, tile.question);
@@ -442,7 +580,7 @@ mod tests {
     #[test]
     fn test_binary_preserves_tags() {
         let tile = EncodedTile::new("t1", "Q", "A", &["a", "b", "c"], "d", 0.5);
-        let back = decode_binary(&encode_binary(&tile)).unwrap();
+        let back = decode_binary(&encode_binary(&tile).unwrap()).unwrap();
         assert_eq!(back.tags, vec!["a", "b", "c"]);
     }
 
@@ -454,14 +592,14 @@ mod tests {
     #[test]
     fn test_binary_empty_fields() {
         let tile = EncodedTile::new("", "", "", &[], "", 0.0);
-        let back = decode_binary(&encode_binary(&tile)).unwrap();
+        let back = decode_binary(&encode_binary(&tile).unwrap()).unwrap();
         assert_eq!(back.id, "");
     }
 
     #[test]
     fn test_base64_roundtrip() {
         let tile = sample_tile();
-        let b64 = encode_base64(&tile);
+        let b64 = encode_base64(&tile).unwrap();
         assert!(!b64.is_empty());
         let back = decode_base64(&b64).unwrap();
         assert_eq!(back.id, tile.id);
@@ -477,7 +615,7 @@ mod tests {
     #[test]
     fn test_binary_confidence_precision() {
         let tile = EncodedTile::new("t", "Q", "A", &[], "d", 0.123456789);
-        let back = decode_binary(&encode_binary(&tile)).unwrap();
+        let back = decode_binary(&encode_binary(&tile).unwrap()).unwrap();
         // f32 precision ~6 digits
         assert!((back.confidence - 0.123456789).abs() < 0.0001);
     }
@@ -485,7 +623,7 @@ mod tests {
     #[test]
     fn test_json_with_quotes() {
         let tile = EncodedTile::new("t", "He said \"hello\"", "Yes", &[], "d", 0.5);
-        let json = encode_json(&tile);
+        let json = encode_json(&tile).unwrap();
         let back = decode_json(&json).unwrap();
         assert_eq!(back.question, "He said \"hello\"");
     }
@@ -495,7 +633,7 @@ mod tests {
         let tile = EncodedTile::new("t", "Q", "A", &[], "d", 0.5);
         let mut t2 = tile.clone();
         t2.use_count = 42;
-        let back = decode_binary(&encode_binary(&t2)).unwrap();
+        let back = decode_binary(&encode_binary(&t2).unwrap()).unwrap();
         assert_eq!(back.use_count, 42);
     }
 
@@ -503,7 +641,7 @@ mod tests {
     fn test_binary_ghost_score() {
         let mut tile = sample_tile();
         tile.ghost_score = 0.75;
-        let back = decode_binary(&encode_binary(&tile)).unwrap();
+        let back = decode_binary(&encode_binary(&tile).unwrap()).unwrap();
         assert!((back.ghost_score - 0.75).abs() < 0.01);
     }
 
@@ -520,10 +658,9 @@ mod tests {
     }
 
     #[test]
-    fn test_long_string_truncation() {
+    fn test_long_string_is_refused() {
         let long_q = "x".repeat(200);
         let tile = EncodedTile::new("t", &long_q, "A", &[], "d", 0.5);
-        let back = decode_binary(&encode_binary(&tile)).unwrap();
-        assert_eq!(back.question.len(), 128); // truncated
+        assert_eq!(encode_binary(&tile), Err(EncodeError::TooLong("question")));
     }
 }
