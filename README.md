@@ -10,6 +10,30 @@ binary record (lossless, or refused), and standard base64 of that record
 plato-tile-encoder = "0.2.0"
 ```
 
+## Quick start
+
+```rust
+use plato_tile_encoder::{decode_binary, decode_json, encode_binary, encode_json, EncodedTile};
+
+// id, question, answer, tags, topic, confidence
+let tile = EncodedTile::new("t1", "How deep?", "4.2 m", &["boat"], "nav", 0.9);
+
+// JSON, when something else has to read it. Nothing is lost.
+let json = encode_json(&tile).unwrap();
+assert_eq!(decode_json(&json).unwrap().answer, "4.2 m");
+
+// Always 384 bytes, when you want records of one size.
+let record = encode_binary(&tile).unwrap();
+assert_eq!(record.len(), 384);
+assert_eq!(decode_binary(&record).unwrap().id, "t1");
+
+// Text that doesn't fit is an error, never cut short.
+let long = EncodedTile::new("t2", &"?".repeat(500), "", &[], "nav", 0.9);
+assert!(encode_binary(&long).is_err());
+```
+
+`cargo run --example record_file` writes records to a file and reads the third one directly.
+
 ## Why it exists
 
 How do you move a knowledge tile between processes without pulling in
@@ -130,7 +154,7 @@ missing trailing `=` and rejects any other character (whitespace,
 three record bytes `74 31 00` in base64 are `dDEA` (011101 000011
 000100 000000 → `d D E A`).
 
-```text
+```rust
 use plato_tile_encoder::*;
 
 let t = EncodedTile::new("t1", "Q", "A", &["math", "geo"], "math", 0.9);
